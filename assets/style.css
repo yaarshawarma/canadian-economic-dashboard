@@ -1,0 +1,18 @@
+body { margin: 0; background: #f9f9f9; color: #191919; font-family: system-ui, sans-serif; }
+main { max-width: 1160px; margin: 0 auto; padding: 32px 20px; }
+h1 { margin: 0 0 4px; font-size: 28px; }
+h2 { margin: 0; font-size: 16px; }
+p, .label, footer { color: #666; font-size: 13px; margin: 2px 0 12px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 20px 0; }
+.tile, article, details { background: #fff; border: 1px solid #e7e7e7; border-radius: 8px; padding: 14px; }
+.tile .label { margin: 0; }
+.number { font-size: 24px; font-weight: 600; margin: 4px 0; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: 14px; margin: 28px 0 14px; }
+article { min-width: 0; }
+summary { cursor: pointer; }
+.scroll { overflow: auto; max-height: 420px; margin-top: 12px; }
+table { border-collapse: collapse; font-size: 13px; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: 6px 10px; text-align: right; border-bottom: 1px solid #e7e7e7; }
+footer { margin-top: 20px; }
+article:last-child:nth-child(odd) { grid-column: 1 / -1; }
+:root { --Dash-Fill-Interactive-Strong: #257de0; }
