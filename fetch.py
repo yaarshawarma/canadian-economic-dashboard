@@ -3,12 +3,13 @@
 Run: uv run fetch.py
 """
 
+import csv
 import sqlite3
 from pathlib import Path
 
 import requests
 
-from series import BANK_OF_CANADA, STATCAN
+from series import BANK_OF_CANADA, FEDERAL_DEBT_CSV, STATCAN
 
 DB = Path(__file__).with_name("economy.db")
 STATCAN_URL = "https://www150.statcan.gc.ca/t1/wds/rest/getDataFromVectorsAndLatestNPeriods"
@@ -42,6 +43,11 @@ def parse_boc(payload):
     return rows
 
 
+def read_federal_debt():
+    with open(Path(__file__).parent / FEDERAL_DEBT_CSV, newline="") as file:
+        return [("federal_debt", row["date"], float(row["percent_of_gdp"])) for row in csv.DictReader(file)]
+
+
 def download():
     body = [{"vectorId": vector, "latestN": 2000} for vector, _, _ in STATCAN.values()]
     statcan = requests.post(STATCAN_URL, json=body, timeout=60)
@@ -49,7 +55,7 @@ def download():
     codes = ",".join(series for series, _ in BANK_OF_CANADA.values())
     boc = requests.get(BOC_URL.format(codes), params={"start_date": "1960-01-01"}, timeout=60)
     boc.raise_for_status()
-    return parse_statcan(statcan.json()) + parse_boc(boc.json())
+    return parse_statcan(statcan.json()) + parse_boc(boc.json()) + read_federal_debt()
 
 
 def save(rows, db=DB):

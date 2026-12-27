@@ -1,4 +1,4 @@
-"""Numbers over Noise: a Canadian economic dashboard.
+"""Numbers over Noise: every prime minister since 1968, and what the economy did next.
 
 Run: uv run app.py, then open http://127.0.0.1:8050
 """
@@ -8,196 +8,347 @@ from pathlib import Path
 
 import pandas as pd
 import plotly.graph_objects as go
-from dash import Dash, Input, Output, dcc, html
+from dash import ALL, Dash, Input, Output, State, ctx, dcc, html
 
 import fetch
-from history import EVENTS, PRIME_MINISTERS
+from history import C, ELECTIONS, EVENTS, L, TERMS, WIKI
 
 HERE = Path(__file__).parent
-FIRST_DATE = pd.Timestamp("1962-01-01")
+START = pd.Timestamp(TERMS[0].start)
 INK, GRID = "#17120f", "#eeeeee"
-SEA, TERRACOTTA = "#3b6d88", "#c26a50"
+COLOUR = {L: "#d0342c", C: "#1f5fa8"}
+SHORT_STAY = 365  # days
 
-# One entry per topic. "sentence" turns the latest value into plain English.
-TOPICS = {
-    "prices": {
-        "tab": "Prices", "lines": [("inflation", "Inflation")], "unit": "%", "decimals": 1,
-        "sentence": lambda v: f"Everyday prices are {abs(v):.1f}% {'higher' if v >= 0 else 'lower'} than a year ago.",
-        "why": "Inflation is how fast your money loses buying power. The Bank of Canada aims for about 2% a year.",
+# "average" metrics are compared by their average while in office.
+# "change" metrics build up over decades, so they are compared by how much they moved.
+METRICS = {
+    "inflation": {
+        "tab": "Inflation", "kind": "average", "unit": "%", "decimals": 1, "name": "Inflation",
+        "why": "Inflation is how fast prices rise. When it is high, your pay buys less each month.",
     },
-    "growth": {
-        "tab": "Growth", "lines": [("gdp_growth", "GDP growth")], "unit": "%", "decimals": 1,
-        "sentence": lambda v: f"The economy is {abs(v):.1f}% {'bigger' if v >= 0 else 'smaller'} than a year ago.",
-        "why": "GDP is the value of everything the country produces. When it grows, there is usually more work and more income to go around.",
+    "unemployment": {
+        "tab": "Unemployment", "kind": "average", "unit": "%", "decimals": 1, "name": "Unemployment",
+        "why": "This is the share of people who want a job and can't find one. It leaves out people who have stopped looking.",
     },
-    "jobs": {
-        "tab": "Jobs", "lines": [("unemployment", "Unemployment rate")], "unit": "%", "decimals": 1,
-        "sentence": lambda v: f"About {round(v)} in every 100 people in the labour force are out of work and looking.",
-        "why": "Unemployment shows how hard it is to find a job. It leaves out people who have stopped looking.",
+    "gdp_growth": {
+        "tab": "Growth", "kind": "average", "unit": "%", "decimals": 1, "name": "Economic growth",
+        "why": "Growth is how much more the country produces than a year earlier. More growth usually means more jobs and income.",
     },
-    "rates": {
-        "tab": "Interest rates", "unit": "%", "decimals": 2,
-        "lines": [("bank_rate", "Bank Rate"), ("long_bond_yield", "Long-term government bonds")],
-        "sentence": lambda v: f"Banks pay {v:.2f}% to borrow overnight from the Bank of Canada.",
-        "why": "Higher rates make mortgages and loans cost more. That slows spending, which helps bring inflation down.",
+    "bank_rate": {
+        "tab": "Interest rates", "spoken": "the Bank Rate was", "kind": "average", "unit": "%", "decimals": 1, "name": "The Bank Rate",
+        "why": "Higher rates make mortgages and loans cost more. The Bank of Canada sets this rate, not the government.",
     },
-    "homes": {
-        "tab": "Home prices", "lines": [("new_home_price_growth", "New home prices")], "unit": "%", "decimals": 1,
-        "sentence": lambda v: f"New homes cost {abs(v):.1f}% {'more' if v >= 0 else 'less'} than a year ago.",
+    "new_home_price_growth": {
+        "tab": "Home prices", "spoken": "yearly growth in new home prices was", "kind": "average", "unit": "%", "decimals": 1, "name": "Yearly growth in new home prices",
         "why": "A home is the biggest purchase most families make. This tracks builders' prices for new homes, not resales.",
     },
-    "building": {
-        "tab": "Home building", "lines": [("housing_starts", "Housing starts")], "unit": "K", "decimals": 0,
-        "sentence": lambda v: f"Builders are starting homes at a pace of about {round(v)},000 a year.",
-        "why": "New supply is one of the few things that can ease housing costs over time. It swings a lot from month to month.",
+    "federal_debt": {
+        "tab": "Federal debt", "kind": "change", "unit": "%", "decimals": 1, "name": "Federal debt",
+        "measure": "of the size of the economy",
+        "why": "This is what the federal government owes, compared with the size of the economy. More debt means more tax money spent on interest.",
     },
-    "debt": {
-        "tab": "Debt", "lines": [("household_debt", "Household debt")], "unit": "%", "decimals": 0,
-        "sentence": lambda v: f"Households owe about ${v / 100:.2f} for every $1 they have to spend in a year.",
-        "why": "The more people owe, the harder a rate increase or a lost job hits them.",
+    "household_debt": {
+        "tab": "Household debt", "kind": "change", "unit": "%", "decimals": 1, "name": "Household debt",
+        "measure": "of yearly income after tax",
+        "why": "This is what families owe, compared with what they have to spend in a year. The more they owe, the more a rate increase hurts.",
+    },
+    "inequality": {
+        "tab": "Inequality", "kind": "change", "unit": "", "decimals": 1, "rate_decimals": 2, "name": "Inequality",
+        "measure": "on the Gini scale",
+        "why": "The Gini scale runs from 0, where everyone has the same income, to 100, where one person has it all. This is income after tax.",
+    },
+    "real_wage": {
+        "tab": "Real wages", "spoken": "the average hourly wage was", "kind": "change", "unit": "$", "decimals": 2, "name": "The average hourly wage",
+        "measure": "in {year} dollars",
+        "why": "This is average hourly pay after removing inflation, so you can see whether pay really bought more.",
     },
 }
-RANGES = {"All years": None, "30 years": 30, "10 years": 10}
-QUARTERLY = {"gdp_growth", "household_debt"}
 
 
 def load(db=fetch.DB):
     connection = sqlite3.connect(db)
     data = pd.read_sql_query((HERE / "queries.sql").read_text(), connection, parse_dates=["date"])
     connection.close()
-    return data[data.date >= FIRST_DATE]
+    return data
 
 
-def series(data, indicator):
-    return data[data.indicator == indicator].set_index("date").value
+def series(data, metric):
+    return data[data.indicator == metric].set_index("date").value
 
 
-def show(value, topic):
-    return f"{value:.{topic['decimals']}f}{topic['unit']}"
+def show(value, metric, signed=False, decimals=None):
+    m = METRICS[metric]
+    sign = "-" if value < 0 else "+" if signed else ""
+    number = f"{abs(value):.{m['decimals'] if decimals is None else decimals}f}"
+    if float(number) == 0:
+        sign = ""
+    return f"{sign}${number}" if m["unit"] == "$" else f"{sign}{number}{m['unit']}"
 
 
-def period(indicator, date):
-    return f"Q{date.quarter} {date.year}" if indicator in QUARTERLY else f"{date:%B %Y}"
+def show_change(value, metric, decimals=None):
+    """A change in a percentage is in points, not per cent."""
+    text = show(value, metric, signed=True, decimals=decimals).replace("%", "")
+    return text if METRICS[metric]["unit"] == "$" else f"{text} points"
 
 
-def comparison(values, topic):
-    """Compare the latest value with the average of the ten years up to it."""
-    last = values.index[-1]
-    average = values[values.index > last - pd.DateOffset(years=10)].mean()
-    now, usual = show(values.iloc[-1], topic), show(average, topic)
-    if now == usual:
-        return f"That matches the 10-year average of {usual}."
-    return f"That is {'above' if values.iloc[-1] > average else 'below'} the 10-year average of {usual}."
+def term_dates():
+    """(start, end) for every term. The current term has no end yet."""
+    starts = [pd.Timestamp(term.start) for term in TERMS]
+    return list(zip(starts, starts[1:] + [None]))
 
 
-def terms(start, end):
-    """Prime Ministers in office between two dates, with each term cut to fit."""
-    starts = [pd.Timestamp(first) for _, first in PRIME_MINISTERS] + [pd.Timestamp.max]
-    for (name, _), first, last in zip(PRIME_MINISTERS, starts, starts[1:]):
-        if first < end and last > start:
-            yield name, max(first, start), min(last, end)
+def nearest(values, date):
+    return values.index[abs(values.index - date).argmin()]
 
 
-def figure(data, key, years, narrow=False):
-    topic = TOPICS[key]
-    columns = [(series(data, i), label) for i, label in topic["lines"]]
-    end = columns[0][0].index[-1]
-    start = max(columns[0][0].index[0], end - pd.DateOffset(years=years)) if years else columns[0][0].index[0]
-    span = end - start
+def summarise(values, start, end, kind):
+    """What happened to one metric during one term. None if there is no data for it."""
+    inside = values[(values.index >= start) & (values.index < (end or pd.Timestamp.max))]
+    if kind == "average":
+        if inside.empty:
+            return None
+        return {"value": inside.mean(), "high": inside.max(), "high_date": inside.idxmax(),
+                "low": inside.min(), "low_date": inside.idxmin(), "sum": inside.sum(), "count": len(inside)}
+    if end is not None and end <= values.index[0]:
+        return None
+    first = nearest(values, start)
+    last = nearest(values, end) if end is not None else values.index[-1]
+    if first >= last:
+        return None
+    years = (last - first).days / 365.25
+    return {"value": values[last] - values[first], "first": values[first], "last": values[last],
+            "first_date": first, "last_date": last, "years": years,
+            # Most of these figures are yearly, so they can't describe a stay of a few months.
+            "short": end is not None and (end - start).days < SHORT_STAY}
+
+
+def by_term(data, metric):
+    values = series(data, metric)
+    return [summarise(values, start, end, METRICS[metric]["kind"]) for start, end in term_dates()]
+
+
+def by_party(data, metric):
+    """Average for each party, or the average change per year it governed."""
+    result = {}
+    for party in (L, C):
+        found = [r for term, r in zip(TERMS, by_term(data, metric)) if term.party == party and r]
+        if METRICS[metric]["kind"] == "average":
+            result[party] = sum(r["sum"] for r in found) / sum(r["count"] for r in found)
+        else:
+            result[party] = sum(r["value"] for r in found) / sum(r["years"] for r in found)
+    return result
+
+
+def at_election(values, date):
+    """The latest figure for a period that began before the vote, if it is less than about a year old."""
+    before = values[values.index <= pd.Timestamp(date)]
+    if before.empty or (pd.Timestamp(date) - before.index[-1]).days > 400:
+        return None
+    return before.iloc[-1]
+
+
+def measure(data, metric):
+    return METRICS[metric].get("measure", "").format(year=series(data, metric).index[-1].year)
+
+
+def figure(data, metric, selected=None, narrow=False):
+    values = series(data, metric)
+    values = values[values.index >= START]
+    first, last = values.index[0], values.index[-1]
+    m = METRICS[metric]
     chart = go.Figure()
-
-    # On a phone the names only fit when a shorter period is shown.
-    names = [] if narrow and not years else terms(start, end)
-    for name, first, last in names:
-        chart.add_shape(type="line", xref="x", yref="paper", x0=first, x1=first, y0=-0.09, y1=-0.02,
-                        line={"color": "#cfcfcf", "width": 1})
-        if (last - first) / span > 0.085:
-            chart.add_annotation(x=first + (last - first) / 2, y=-0.025, yref="paper", yanchor="top",
-                                 text=name, showarrow=False, font={"size": 11, "color": INK})
-
+    for i, (term, (start, end)) in enumerate(zip(TERMS, term_dates())):
+        end = end or last
+        inside = values[(values.index >= start) & (values.index <= end)]
+        after = values[values.index > end]
+        if not after.empty and not inside.empty:
+            inside = pd.concat([inside, after.iloc[:1]])  # join up with the next term
+        faded = selected is not None and selected != i
+        if len(inside):
+            text = [show(v, metric) for v in inside]
+            chart.add_scatter(
+                x=inside.index, y=inside, mode="lines", name=term.short, text=text, opacity=0.22 if faded else 1,
+                line={"color": COLOUR[term.party], "width": 2.5}, showlegend=False,
+                hovertemplate=f"<b>%{{text}}</b>  %{{x|%b %Y}}<br>{term.short}, {term.party}<extra></extra>",
+            )
+        shown_from, shown_to = max(start, first), min(end, last)
+        share = (shown_to - shown_from) / (last - first) if shown_to > shown_from else 0
+        if start > first:
+            chart.add_shape(type="line", xref="x", yref="paper", x0=start, x1=start, y0=0, y1=1.1,
+                            line={"color": "#dddddd", "width": 1}, layer="below")
+        if share > (0.17 if narrow else 0.075):
+            chart.add_annotation(x=shown_from + (shown_to - shown_from) / 2, y=1.03, yref="paper", yanchor="bottom",
+                                 text=f"<b>{term.short}</b>", showarrow=False,
+                                 font={"size": 13, "color": COLOUR[term.party]})
     for date, label in EVENTS:
         date = pd.Timestamp(date)
-        if start < date < end:
-            chart.add_shape(type="line", xref="x", yref="paper", x0=date, x1=date, y0=0, y1=1,
-                            line={"color": "#cfcfcf", "width": 1}, layer="below")
-            chart.add_annotation(x=date, y=1, yref="paper", yanchor="bottom", text=label,
-                                 showarrow=False, font={"size": 11, "color": INK})
-
-    for (values, label), colour in zip(columns, (SEA, TERRACOTTA)):
-        values = values[values.index >= start]
-        chart.add_scatter(x=values.index, y=values, name=label, mode="lines",
-                          line={"color": colour, "width": 2.5},
-                          hovertemplate=f"%{{y:.{topic['decimals']}f}}{topic['unit']}")
-
-        chart.add_scatter(x=values.index[-1:], y=values[-1:], mode="markers", hoverinfo="skip", showlegend=False, cliponaxis=False,
-                          marker={"color": colour, "size": 9, "line": {"color": "white", "width": 2}})
-
-    many = len(columns) > 1
+        if first < date < last and not narrow:
+            y = values.iloc[abs(values.index - date).argmin()]
+            reach = (last - first) * 0.045  # about half a label, so it clears the line on both sides
+            top = values[(values.index >= date - reach) & (values.index <= date + reach)].max()
+            chart.add_annotation(x=date, y=y, ax=date, axref="x", ay=top + 0.07 * (values.max() - values.min()), ayref="y",
+                                 text=label, showarrow=True, arrowhead=0, arrowwidth=1, arrowcolor=INK,
+                                 font={"size": 12, "color": INK}, borderpad=1)
     chart.update_layout(
-        height=400, margin={"l": 4, "r": 20, "t": 62 if many else 30, "b": 8},
-        paper_bgcolor="white", plot_bgcolor="white", hovermode="x unified",
-        font={"family": "system-ui, sans-serif", "size": 12, "color": INK},
-        showlegend=many, legend={"orientation": "h", "y": 1.17, "x": 0},
+        height=330 if narrow else 400, margin={"l": 4, "r": 12, "t": 44, "b": 8}, paper_bgcolor="white",
+        plot_bgcolor="white", hovermode="closest", hoverdistance=60,
+        hoverlabel={"bgcolor": "white", "font": {"size": 14, "color": INK}},
+        font={"family": "Helvetica Neue, Arial, sans-serif", "size": 12, "color": INK},
     )
-    chart.update_xaxes(range=[start, end], showgrid=False, nticks=7, hoverformat="%b %Y", ticklabelstandoff=30)
-    chart.update_yaxes(gridcolor=GRID, zerolinecolor="#bdbdbd", ticksuffix=topic["unit"], automargin=True, nticks=6)
+    chart.update_xaxes(range=[first, last], showgrid=False, nticks=5 if narrow else 8)
+    chart.update_yaxes(gridcolor=GRID, zerolinecolor="#bdbdbd", automargin=True, nticks=6,
+                       tickprefix="$" if m["unit"] == "$" else "", ticksuffix="%" if m["unit"] == "%" else "")
     return chart
 
 
-def yearly_table(data, key):
-    topic = TOPICS[key]
-    columns = [(label, series(data, i)) for i, label in topic["lines"]]
-    table = pd.DataFrame({label: values.groupby(values.index.year).mean() for label, values in columns})
-    return html.Table([
-        html.Thead(html.Tr([html.Th("Year")] + [html.Th(label) for label in table])),
-        html.Tbody([html.Tr([html.Th(year)] + [html.Td("" if pd.isna(v) else show(v, topic)) for v in row])
-                    for year, row in zip(table.index[::-1], table.values[::-1])]),
+def headline(data, metric):
+    m, party = METRICS[metric], by_party(data, metric)
+    if m["kind"] == "average":
+        intro = f"{m['name']} averaged"
+        cards = [(show(party[p], metric), f"in {p} years") for p in (L, C)]
+    else:
+        intro = f"{m['name']} moved by"
+        cards = [(show_change(party[p], metric, m.get("rate_decimals")), f"a year under {p}s") for p in (L, C)]
+    values = series(data, metric)
+    note = "" if values.index[0] <= START else f"Data starts in {values.index[0].year}."
+    return [
+        html.H2(intro),
+        html.Div(className="versus", children=[
+            html.Div([html.Div(number, className="big", style={"color": COLOUR[p]}), html.Div(label)])
+            for p, (number, label) in zip((L, C), cards)]),
+        html.P(f"{m['why']} {note}".strip()),
+        html.P("This is what happened in those years. It doesn't prove the party caused it.", className="why"),
+    ]
+
+
+def years_text(start, end):
+    if end is not None and end.year == start.year:
+        return str(start.year)
+    return f"{start.year} to {end.year if end is not None else 'now'}"
+
+
+def details(term, start, end, result, data, metric):
+    m = METRICS[metric]
+    if result is None:
+        facts = f"There isn't enough {m['tab'].lower()} data to measure this time in office."
+    elif m["kind"] == "average":
+        facts = (f"Highest: {show(result['high'], metric)} in {result['high_date']:%B %Y}. "
+                 f"Lowest: {show(result['low'], metric)} in {result['low_date']:%B %Y}.")
+    else:
+        facts = (f"From {show(result['first'], metric)} in {result['first_date'].year} to "
+                 f"{show(result['last'], metric)} in {result['last_date'].year}, {measure(data, metric)}.")
+    days = (end - start).days if end is not None else None
+    if days and days < SHORT_STAY:
+        facts += f" Only {days} days in office, so this says little about their choices."
+    return html.Div(className="details", children=[
+        html.P(facts),
+        html.Ul([html.Li([f"{what}. ", html.A("Source", href=WIKI + page, target="_blank", rel="noopener",
+                                              **{"aria-label": f"Source: {what}"})])
+                 for what, page in term.policies]),
     ])
+
+
+def leader_rows(data, metric, selected):
+    results = by_term(data, metric)
+    kind = METRICS[metric]["kind"]
+    dates = series(data, metric).index
+    biggest = max(abs(r["value"]) for r in results if r and not r.get("short"))
+    rows = []
+    for i, (term, (start, end), result) in enumerate(zip(TERMS, term_dates(), results)):
+        if result and result.get("short"):
+            result = None
+        missing = "Too short" if end is not None and end > dates[0] and (end - start).days < SHORT_STAY else "No data"
+        text = missing if result is None else (
+            show(result["value"], metric) if kind == "average" else show_change(result["value"], metric))
+        width = 0 if result is None else 100 * abs(result["value"]) / biggest
+        negative = result is not None and result["value"] < 0
+        bar = None if result is None else html.Span(className="bar", style={
+            "width": f"{width:.1f}%", "background": "white" if negative else COLOUR[term.party],
+            "borderColor": COLOUR[term.party]})
+        rows.append(html.Button(
+            id={"type": "leader", "index": i}, className="leader", **{"aria-expanded": str(selected == i).lower()},
+            children=[
+                html.Span([html.B(term.short), f" {years_text(start, end)}"], className="who"),
+                html.Span(term.party, className="party", style={"color": COLOUR[term.party]}),
+                html.Span(bar, className="track"), html.Span(text, className="value"),
+                html.Span("−" if selected == i else "+", className="sign"),
+            ]))
+        if selected == i:
+            rows.append(details(term, start, end, result, data, metric))
+    return rows
+
+
+def elections(data, metric):
+    values, m = series(data, metric), METRICS[metric]
+    rows, kept, changed = [], [], []
+    for date, winner, party, share, new_party in ELECTIONS:
+        value = at_election(values, date)
+        if value is not None:
+            (changed if new_party else kept).append(value)
+        rows.append(html.Tr(className="changed" if new_party else "", children=[
+            html.Th(f"{pd.Timestamp(date):%b %Y}"), html.Td([html.B(winner), " ", html.Span(f"{share:.0f}% of votes"),
+                     html.Span(party, className="phone", style={"color": COLOUR[party]})]),
+            html.Td(party, style={"color": COLOUR[party]}), html.Td("New party" if new_party else "Same party"),
+            html.Td("No data" if value is None else show(value, metric)),
+        ]))
+    def average(found):
+        return show(sum(found) / len(found), metric)
+
+    sentence = (f"When voters switched parties, {m.get('spoken', m['tab'].lower() + ' was')} {average(changed)} on average. "
+                f"When they kept the same party, it was {average(kept)}.")
+    return [
+        html.P(sentence, className="finding"),
+        html.P(f"That compares {len(changed)} switches with {len(kept)} elections where the party stayed. "
+               "It shows what voters were living with, not why each person voted."),
+        html.Div(className="scroll", children=html.Table([
+            html.Thead(html.Tr([html.Th(t) for t in ("Election", "Winner", "Party", "Result", m["tab"])])),
+            html.Tbody(rows[::-1]),
+        ])),
+    ]
 
 
 def create_app(data):
     app = Dash(__name__, title="Numbers over Noise")
     app.layout = html.Main([
-        html.Header(html.H1("Numbers over Noise")),
-        dcc.RadioItems({key: topic["tab"] for key, topic in TOPICS.items()}, "prices", id="topic", className="tabs topics"),
-        html.Section(className="main", children=[
-            html.Div(className="headline", children=[
-                html.Div([html.Div(id="number"), html.Div(id="when")]),
-                html.H2([html.Span(id="sentence"), " ", html.Span(id="compare")]),
-            ]),
-            dcc.RadioItems(list(RANGES), "All years", id="range", className="tabs ranges"),
-            dcc.Graph(id="chart", config={"displayModeBar": False}),
-            dcc.Store(id="narrow"),
+        html.Header([html.Div("Numbers over Noise", className="name"),
+                     html.H1("Every prime minister since 1968, and what the economy did next.")]),
+        dcc.RadioItems({k: m["tab"] for k, m in METRICS.items()}, "inflation", id="metric", className="tabs"),
+        html.Section(id="headline"),
+        dcc.Graph(id="chart", config={"displayModeBar": False}),
+        html.Section([html.H2("By prime minister"), html.P(id="how"), html.Div(id="leaders")]),
+        html.Section([html.H2("What voters were living with on election day"), html.Div(id="elections")]),
+        html.Section([
+            html.H2("Read this fairly"),
+            html.P("Recessions, COVID, the Bank of Canada and earlier governments all played a part. "
+                   "Conservative includes the Progressive Conservatives, who last governed in 1993."),
+            html.P(["Adapted from Statistics Canada data, under its Open Licence, with data from the Bank of Canada and the "
+                    "Department of Finance. None of them endorses this product. Election results and policy facts link to "
+                    "Wikipedia. ", html.A("See every source", target="_blank", rel="noopener",
+                    href="https://github.com/yaarshawarma/canadian-economic-dashboard#data")]),
         ]),
-        html.Section(className="why", children=[html.H3("Why it matters"), html.P(id="why")]),
-        html.Details([
-            html.Summary("Data and sources"),
-            html.P("Prime Ministers and events show timing, not proof of cause. Adapted from Statistics Canada data, "
-                   "under its Open Licence, and Bank of Canada data. Neither endorses this product."),
-            html.Div(id="table", className="scroll"),
-        ]),
+        dcc.Store(id="selected"), dcc.Store(id="narrow"),
     ])
+    app.clientside_callback("() => window.matchMedia('(max-width: 640px)').matches", Output("narrow", "data"), Input("narrow", "id"))
 
-    @app.callback(
-        Output("number", "children"), Output("when", "children"), Output("sentence", "children"),
-        Output("compare", "children"), Output("why", "children"), Output("table", "children"),
-        Input("topic", "value"),
-    )
-    def update_words(key):
-        topic = TOPICS[key]
-        indicator = topic["lines"][0][0]
-        values = series(data, indicator)
-        return (show(values.iloc[-1], topic), period(indicator, values.index[-1]), topic["sentence"](values.iloc[-1]),
-                comparison(values, topic), topic["why"], yearly_table(data, key))
+    @app.callback(Output("headline", "children"), Output("elections", "children"), Output("how", "children"),
+                  Input("metric", "value"))
+    def update_words(metric):
+        how = ("Average while in office." if METRICS[metric]["kind"] == "average" else
+               "Total change from the start to the end of their time in office. An outlined bar means it went down.")
+        return headline(data, metric), elections(data, metric), f"{how} Choose a name to see more."
 
-    app.clientside_callback("() => window.innerWidth < 640", Output("narrow", "data"), Input("narrow", "id"))
+    @app.callback(Output("selected", "data"), Input({"type": "leader", "index": ALL}, "n_clicks"),
+                  State("selected", "data"), prevent_initial_call=True)
+    def choose(clicks, selected):
+        if not any(clicks):  # the list was redrawn, nobody clicked
+            return selected
+        index = ctx.triggered_id["index"]
+        return None if index == selected else index
 
-    @app.callback(
-        Output("chart", "figure"),
-        Input("topic", "value"), Input("range", "value"), Input("narrow", "data"),
-    )
-    def update_chart(key, label, narrow):
-        return figure(data, key, RANGES[label], narrow)
+    @app.callback(Output("leaders", "children"), Output("chart", "figure"), Input("metric", "value"),
+                  Input("selected", "data"), Input("narrow", "data"))
+    def update_view(metric, selected, narrow):
+        return leader_rows(data, metric, selected), figure(data, metric, selected, narrow)
 
     return app
 
