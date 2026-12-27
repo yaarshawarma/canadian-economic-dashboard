@@ -1,4 +1,7 @@
-"""Canadian Economic Dashboard. Run: uv run app.py, then open http://127.0.0.1:8050"""
+"""Numbers over Noise: a Canadian economic dashboard.
+
+Run: uv run app.py, then open http://127.0.0.1:8050
+"""
 
 import sqlite3
 from pathlib import Path
@@ -8,118 +11,193 @@ import plotly.graph_objects as go
 from dash import Dash, Input, Output, dcc, html
 
 import fetch
+from history import EVENTS, PRIME_MINISTERS
 
 HERE = Path(__file__).parent
-FIRST_YEAR = 1962
-BLUE, ORANGE = "#257de0", "#f47230"
-MUTED, GRID, AXIS = "#666666", "#e7e7e7", "#c2c2c2"
+FIRST_DATE = pd.Timestamp("1962-01-01")
+INK, GRID = "#17120f", "#eeeeee"
+SEA, TERRACOTTA = "#3b6d88", "#c26a50"
 
-# title, subtitle, [(indicator, label)], unit suffix, decimals, reference line (value, first year)
-CHARTS = {
-    "gdp": ("Economic growth", "Real GDP, change from a year earlier", [("gdp_growth", "GDP growth")], "%", 1, None),
-    "inflation": ("Inflation", "Consumer prices, change from a year earlier. Dotted line: 2% target, from the end of 1995", [("inflation", "Inflation")], "%", 1, (2, 1996)),
-    "jobs": ("Unemployment", "Share of the labour force, from 1976", [("unemployment", "Unemployment rate")], "%", 1, None),
-    "rates": ("Interest rates", "Monthly", [("bank_rate", "Bank Rate"), ("long_bond_yield", "Government bonds, over 10 years")], "%", 2, None),
-    "homes": ("New home prices", "Change from a year earlier, from 1982", [("new_home_price_growth", "New home prices")], "%", 1, None),
-    "starts": ("Housing starts", "Thousands of homes, annual rate, from 1990", [("housing_starts", "Housing starts")], "K", 0, None),
-    "debt": ("Household debt", "Share of disposable income, from 1990", [("household_debt", "Debt to income")], "%", 0, None),
+# One entry per topic. "sentence" turns the latest value into plain English.
+TOPICS = {
+    "prices": {
+        "tab": "Prices", "lines": [("inflation", "Inflation")], "unit": "%", "decimals": 1,
+        "sentence": lambda v: f"Everyday prices are {abs(v):.1f}% {'higher' if v >= 0 else 'lower'} than a year ago.",
+        "why": "Inflation is how fast your money loses buying power. The Bank of Canada aims for about 2% a year.",
+    },
+    "growth": {
+        "tab": "Growth", "lines": [("gdp_growth", "GDP growth")], "unit": "%", "decimals": 1,
+        "sentence": lambda v: f"The economy is {abs(v):.1f}% {'bigger' if v >= 0 else 'smaller'} than a year ago.",
+        "why": "GDP is the value of everything the country produces. When it grows, there is usually more work and more income to go around.",
+    },
+    "jobs": {
+        "tab": "Jobs", "lines": [("unemployment", "Unemployment rate")], "unit": "%", "decimals": 1,
+        "sentence": lambda v: f"About {round(v)} in every 100 people in the labour force are out of work and looking.",
+        "why": "Unemployment shows how hard it is to find a job. It leaves out people who have stopped looking.",
+    },
+    "rates": {
+        "tab": "Interest rates", "unit": "%", "decimals": 2,
+        "lines": [("bank_rate", "Bank Rate"), ("long_bond_yield", "Long-term government bonds")],
+        "sentence": lambda v: f"Banks pay {v:.2f}% to borrow overnight from the Bank of Canada.",
+        "why": "Higher rates make mortgages and loans cost more. That slows spending, which helps bring inflation down.",
+    },
+    "homes": {
+        "tab": "Home prices", "lines": [("new_home_price_growth", "New home prices")], "unit": "%", "decimals": 1,
+        "sentence": lambda v: f"New homes cost {abs(v):.1f}% {'more' if v >= 0 else 'less'} than a year ago.",
+        "why": "A home is the biggest purchase most families make. This tracks builders' prices for new homes, not resales.",
+    },
+    "building": {
+        "tab": "Home building", "lines": [("housing_starts", "Housing starts")], "unit": "K", "decimals": 0,
+        "sentence": lambda v: f"Builders are starting homes at a pace of about {round(v)},000 a year.",
+        "why": "New supply is one of the few things that can ease housing costs over time. It swings a lot from month to month.",
+    },
+    "debt": {
+        "tab": "Debt", "lines": [("household_debt", "Household debt")], "unit": "%", "decimals": 0,
+        "sentence": lambda v: f"Households owe about ${v / 100:.2f} for every $1 they have to spend in a year.",
+        "why": "The more people owe, the harder a rate increase or a lost job hits them.",
+    },
 }
+RANGES = {"All years": None, "30 years": 30, "10 years": 10}
+QUARTERLY = {"gdp_growth", "household_debt"}
 
 
 def load(db=fetch.DB):
     connection = sqlite3.connect(db)
     data = pd.read_sql_query((HERE / "queries.sql").read_text(), connection, parse_dates=["date"])
     connection.close()
-    return data
+    return data[data.date >= FIRST_DATE]
 
 
-def pick(data, indicator, years):
-    rows = data[data.indicator == indicator]
-    return rows[rows.date.dt.year.between(*years)]
+def series(data, indicator):
+    return data[data.indicator == indicator].set_index("date").value
 
 
-def figure(data, key, years):
-    _, _, lines, suffix, decimals, reference = CHARTS[key]
-    chart = go.Figure()
-    for (indicator, label), colour in zip(lines, (BLUE, ORANGE)):
-        rows = pick(data, indicator, years)
-        chart.add_scatter(
-            x=rows.date, y=rows.value, name=label, mode="lines",
-            line={"color": colour, "width": 2},
-            hovertemplate=f"%{{y:.{decimals}f}}{suffix}",
-        )
-    if reference and years[1] >= reference[1]:
-        start = max(reference[1], years[0])
-        chart.add_shape(type="line", x0=f"{start}-01-01", x1=f"{years[1]}-12-31", y0=reference[0], y1=reference[0],
-                        line={"color": MUTED, "width": 1.5, "dash": "dot"})
-    chart.update_layout(
-        height=260, margin={"l": 8, "r": 12, "t": 28 if len(lines) > 1 else 8, "b": 8},
-        paper_bgcolor="white", plot_bgcolor="white", hovermode="x unified",
-        font={"family": "system-ui, sans-serif", "size": 12, "color": MUTED},
-        showlegend=len(lines) > 1, legend={"orientation": "h", "y": 1.14, "x": 0},
-    )
-    chart.update_xaxes(showgrid=False, linecolor=AXIS, hoverformat="%b %Y")
-    chart.update_yaxes(gridcolor=GRID, zerolinecolor=AXIS, ticksuffix=suffix, automargin=True)
-    return chart
-
-
-def tiles(data):
-    cards = []
-    for key in CHARTS:
-        _, _, lines, suffix, decimals, _ = CHARTS[key]
-        indicator, label = lines[0]
-        last = data[data.indicator == indicator].iloc[-1]
-        cards.append(html.Div(className="tile", children=[
-            html.Div(label, className="label"),
-            html.Div(f"{last.value:.{decimals}f}{suffix}", className="number"),
-            html.Div(period(indicator, last.date), className="label"),
-        ]))
-    return cards
+def show(value, topic):
+    return f"{value:.{topic['decimals']}f}{topic['unit']}"
 
 
 def period(indicator, date):
-    if indicator in ("gdp_growth", "household_debt"):
-        return f"Q{date.quarter} {date.year}"
-    return f"{date:%b %Y}"
+    return f"Q{date.quarter} {date.year}" if indicator in QUARTERLY else f"{date:%B %Y}"
 
 
-def yearly_table(data, years):
-    names = {i: label for chart in CHARTS.values() for i, label in chart[2]}
-    rows = data[data.indicator.isin(names) & data.date.dt.year.between(*years)]
-    table = rows.pivot_table(index=rows.date.dt.year, columns="indicator", values="value")
-    table = table.reindex(columns=list(names)).sort_index(ascending=False)
+def comparison(values, topic):
+    """Compare the latest value with the average of the ten years up to it."""
+    last = values.index[-1]
+    average = values[values.index > last - pd.DateOffset(years=10)].mean()
+    now, usual = show(values.iloc[-1], topic), show(average, topic)
+    if now == usual:
+        return f"That matches the 10-year average of {usual}."
+    return f"That is {'above' if values.iloc[-1] > average else 'below'} the 10-year average of {usual}."
+
+
+def terms(start, end):
+    """Prime Ministers in office between two dates, with each term cut to fit."""
+    starts = [pd.Timestamp(first) for _, first in PRIME_MINISTERS] + [pd.Timestamp.max]
+    for (name, _), first, last in zip(PRIME_MINISTERS, starts, starts[1:]):
+        if first < end and last > start:
+            yield name, max(first, start), min(last, end)
+
+
+def figure(data, key, years, narrow=False):
+    topic = TOPICS[key]
+    columns = [(series(data, i), label) for i, label in topic["lines"]]
+    end = columns[0][0].index[-1]
+    start = max(columns[0][0].index[0], end - pd.DateOffset(years=years)) if years else columns[0][0].index[0]
+    span = end - start
+    chart = go.Figure()
+
+    # On a phone the names only fit when a shorter period is shown.
+    names = [] if narrow and not years else terms(start, end)
+    for name, first, last in names:
+        chart.add_shape(type="line", xref="x", yref="paper", x0=first, x1=first, y0=-0.09, y1=-0.02,
+                        line={"color": "#cfcfcf", "width": 1})
+        if (last - first) / span > 0.085:
+            chart.add_annotation(x=first + (last - first) / 2, y=-0.025, yref="paper", yanchor="top",
+                                 text=name, showarrow=False, font={"size": 11, "color": INK})
+
+    for date, label in EVENTS:
+        date = pd.Timestamp(date)
+        if start < date < end:
+            chart.add_shape(type="line", xref="x", yref="paper", x0=date, x1=date, y0=0, y1=1,
+                            line={"color": "#cfcfcf", "width": 1}, layer="below")
+            chart.add_annotation(x=date, y=1, yref="paper", yanchor="bottom", text=label,
+                                 showarrow=False, font={"size": 11, "color": INK})
+
+    for (values, label), colour in zip(columns, (SEA, TERRACOTTA)):
+        values = values[values.index >= start]
+        chart.add_scatter(x=values.index, y=values, name=label, mode="lines",
+                          line={"color": colour, "width": 2.5},
+                          hovertemplate=f"%{{y:.{topic['decimals']}f}}{topic['unit']}")
+
+        chart.add_scatter(x=values.index[-1:], y=values[-1:], mode="markers", hoverinfo="skip", showlegend=False, cliponaxis=False,
+                          marker={"color": colour, "size": 9, "line": {"color": "white", "width": 2}})
+
+    many = len(columns) > 1
+    chart.update_layout(
+        height=400, margin={"l": 4, "r": 20, "t": 62 if many else 30, "b": 8},
+        paper_bgcolor="white", plot_bgcolor="white", hovermode="x unified",
+        font={"family": "system-ui, sans-serif", "size": 12, "color": INK},
+        showlegend=many, legend={"orientation": "h", "y": 1.17, "x": 0},
+    )
+    chart.update_xaxes(range=[start, end], showgrid=False, nticks=7, hoverformat="%b %Y", ticklabelstandoff=30)
+    chart.update_yaxes(gridcolor=GRID, zerolinecolor="#bdbdbd", ticksuffix=topic["unit"], automargin=True, nticks=6)
+    return chart
+
+
+def yearly_table(data, key):
+    topic = TOPICS[key]
+    columns = [(label, series(data, i)) for i, label in topic["lines"]]
+    table = pd.DataFrame({label: values.groupby(values.index.year).mean() for label, values in columns})
     return html.Table([
-        html.Thead(html.Tr([html.Th("Year")] + [html.Th(names[c]) for c in table.columns])),
-        html.Tbody([
-            html.Tr([html.Th(year)] + [html.Td("" if pd.isna(v) else f"{v:.1f}") for v in row])
-            for year, row in zip(table.index, table.values)
-        ]),
+        html.Thead(html.Tr([html.Th("Year")] + [html.Th(label) for label in table])),
+        html.Tbody([html.Tr([html.Th(year)] + [html.Td("" if pd.isna(v) else show(v, topic)) for v in row])
+                    for year, row in zip(table.index[::-1], table.values[::-1])]),
     ])
 
 
 def create_app(data):
-    last_year = int(data.date.dt.year.max())
-    app = Dash(__name__, title="Canadian Economic Dashboard")
+    app = Dash(__name__, title="Numbers over Noise")
     app.layout = html.Main([
-        html.H1("Canadian Economic Dashboard"),
-        html.P("Growth, prices, jobs, housing, interest rates and debt, from official Statistics Canada and Bank of Canada data."),
-        html.Section(tiles(data), className="tiles"),
-        html.Label("Years shown", htmlFor="years"),
-        dcc.RangeSlider(FIRST_YEAR, last_year, 1, value=[FIRST_YEAR, last_year], id="years",
-                        marks={y: str(y) for y in range(1980, last_year + 1, 20)}),
-        html.Section(className="charts", children=[
-            html.Article([html.H2(chart[0]), html.P(chart[1]),
-                          dcc.Graph(id=key, config={"displayModeBar": False})])
-            for key, chart in CHARTS.items()
+        html.Header(html.H1("Numbers over Noise")),
+        dcc.RadioItems({key: topic["tab"] for key, topic in TOPICS.items()}, "prices", id="topic", className="tabs topics"),
+        html.Section(className="main", children=[
+            html.Div(className="headline", children=[
+                html.Div([html.Div(id="number"), html.Div(id="when")]),
+                html.H2([html.Span(id="sentence"), " ", html.Span(id="compare")]),
+            ]),
+            dcc.RadioItems(list(RANGES), "All years", id="range", className="tabs ranges"),
+            dcc.Graph(id="chart", config={"displayModeBar": False}),
+            dcc.Store(id="narrow"),
         ]),
-        html.Details([html.Summary("Yearly averages as a table"), html.Div(id="table", className="scroll")]),
-        html.Footer("Sources: Statistics Canada (Statistics Canada Open Licence) and Bank of Canada. "
-                    "This does not constitute an endorsement by either of this product."),
+        html.Section(className="why", children=[html.H3("Why it matters"), html.P(id="why")]),
+        html.Details([
+            html.Summary("Data and sources"),
+            html.P("Prime Ministers and events show timing, not proof of cause. Adapted from Statistics Canada data, "
+                   "under its Open Licence, and Bank of Canada data. Neither endorses this product."),
+            html.Div(id="table", className="scroll"),
+        ]),
     ])
 
-    @app.callback([Output(key, "figure") for key in CHARTS] + [Output("table", "children")], Input("years", "value"))
-    def update(years):
-        return [figure(data, key, years) for key in CHARTS] + [yearly_table(data, years)]
+    @app.callback(
+        Output("number", "children"), Output("when", "children"), Output("sentence", "children"),
+        Output("compare", "children"), Output("why", "children"), Output("table", "children"),
+        Input("topic", "value"),
+    )
+    def update_words(key):
+        topic = TOPICS[key]
+        indicator = topic["lines"][0][0]
+        values = series(data, indicator)
+        return (show(values.iloc[-1], topic), period(indicator, values.index[-1]), topic["sentence"](values.iloc[-1]),
+                comparison(values, topic), topic["why"], yearly_table(data, key))
+
+    app.clientside_callback("() => window.innerWidth < 640", Output("narrow", "data"), Input("narrow", "id"))
+
+    @app.callback(
+        Output("chart", "figure"),
+        Input("topic", "value"), Input("range", "value"), Input("narrow", "data"),
+    )
+    def update_chart(key, label, narrow):
+        return figure(data, key, RANGES[label], narrow)
 
     return app
 

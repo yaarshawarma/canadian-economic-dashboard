@@ -60,3 +60,17 @@ def test_boc_blank_values_are_skipped():
         {"d": "2024-02-01", "V122530": {"v": ""}},
     ]}
     assert fetch.parse_boc(payload) == [("bank_rate", "2024-01-01", 5.25)]
+
+
+def test_terms_are_cut_to_the_dates_shown():
+    import pandas as pd
+    start, end = pd.Timestamp("2015-01-01"), pd.Timestamp("2025-06-01")
+    found = list(app.terms(start, end))
+    assert [t[0] for t in found] == ["Harper", "J. Trudeau", "Carney"]
+    assert found[0][1] == start and found[-1][2] == end
+
+
+def test_comparison_uses_only_the_last_ten_years():
+    import pandas as pd
+    values = pd.Series([50.0, 2.0, 4.0], index=pd.to_datetime(["2000-01-01", "2020-01-01", "2024-01-01"]))
+    assert app.comparison(values, app.TOPICS["prices"]) == "That is above the 10-year average of 3.0%."

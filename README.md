@@ -1,10 +1,21 @@
-# Canadian Economic Dashboard
+# Numbers over Noise
 
-An interactive dashboard of Canada's economy: growth, inflation, unemployment, interest rates, housing and household debt. It uses official data from the Statistics Canada and Bank of Canada APIs.
+A Canadian economic dashboard that shows one number at a time. Pick a topic, read what it means in plain English, then see how it has changed since the 1960s.
 
-First made in 2025. This version was rebuilt from scratch in December 2026.
+![The dashboard on the Prices topic: the latest inflation rate, a one-line explanation and a chart with key events marked](docs/dashboard.png)
 
-![The dashboard, showing headline numbers above charts of each indicator](docs/dashboard.png)
+## Why
+
+Economic data is easy to find and hard to read. This dashboard explains each number without jargon and shows what was happening at the time.
+
+## What you see
+
+- **Seven topics:** growth, prices, jobs, interest rates, home prices, home building and household debt.
+- **One headline:** the latest number, a sentence saying what it means, and how it compares with the past 10 years.
+- **Context on the chart:** who was Prime Minister, and events such as the 1973 oil shock and COVID-19. This shows timing, not proof of cause.
+- **Why it matters:** a short explanation for each topic.
+
+The first version was made in early 2025. This one was rebuilt from scratch in December 2026.
 
 ## Run it
 
@@ -21,7 +32,8 @@ Then open http://127.0.0.1:8050. Run `fetch.py` again whenever you want newer da
 
 1. `fetch.py` downloads eight series and stores them in a local SQLite database. If a series fails, it stops and keeps the old data.
 2. `queries.sql` calculates growth from the same period a year earlier.
-3. `app.py` draws the charts with Plotly Dash. A slider changes the years shown, and a table gives yearly averages.
+3. `history.py` lists the Prime Ministers and events shown on the charts.
+4. `app.py` builds the page with Plotly Dash.
 
 ## Data
 
@@ -36,7 +48,7 @@ Then open http://127.0.0.1:8050. Run `fetch.py` again whenever you want newer da
 | Government bond yield, over 10 years | Statistics Canada 10-10-0122-01 | v122487 | 1936 |
 | Bank Rate | Bank of Canada | V122530 | 1960 |
 
-The charts begin in 1962, the first year with GDP growth.
+The page begins in 1962, the first year with GDP growth.
 
 ## Limits
 
